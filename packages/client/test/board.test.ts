@@ -189,21 +189,24 @@ test('P1 押して選ぶ：矩形に入る点はその部隊、重なりは手�
   assert.equal(pickSquad(cav, null, 50, 200 - 30), 9);
 });
 
-test('W1 歩いた距離：戦場の座標の差で積む。カメラだけを動かしても増えない。初め・飛んだとき・隠したときに 0', () => {
+test('W1 歩いた距離：戦場の座標の差で積む。カメラだけを動かしても増えない。初め・飛んだとき・隠したときに 0。戦っていても足さない', () => {
   const w = new WalkTracker();
-  assert.equal(w.update(3, 4, 16, false), 0);
-  assert.equal(w.update(3, 4, 16, false), 0);
-  assert.equal(r3(w.update(3.1, 4, 16, false)), 3.2);
+  assert.equal(w.update(3, 4), 0);
+  assert.equal(w.update(3, 4), 0);
+  assert.equal(r3(w.update(3.1, 4)), 3.2);
   // 2 マスを超えて飛んだら、足さずに 0 に戻す（design §14.8。Codex の再現：(0,0) → (1,0) → (4,0) で 0）
-  assert.equal(r3(w.update(6, 4, 16, false)), 0);
+  assert.equal(r3(w.update(6, 4)), 0);
   const j = new WalkTracker();
-  j.update(0, 0, 16, false);
-  assert.equal(r3(j.update(1, 0, 16, false)), 32);
-  assert.equal(j.update(4, 0, 16, false), 0);
-  // 戦っている間は止まっていても 1 秒に 5.3px
-  assert.equal(r3(w.update(6, 4, 1000, true)), 5.3);
+  j.update(0, 0);
+  assert.equal(r3(j.update(1, 0)), 32);
+  assert.equal(j.update(4, 0), 0);
+  // 止まっていれば、どれだけ時間がたっても増えない（戦っている間の足踏みはやめた。design §17.4）
+  assert.equal(r3(w.update(6, 4)), 0);
+  assert.equal(r3(w.update(6, 4)), 0);
+  // 実際に動いた距離は、いまどおり積む
+  assert.equal(r3(w.update(6.5, 4)), 16);
   w.reset();
-  assert.equal(w.update(6, 4, 16, false), 0);
+  assert.equal(w.update(6, 4), 0);
   assert.equal(walkFrame(100, 0, 0, false), 0);
   assert.equal(walkFrame(2.8, 0, 0, true), 1);
 });

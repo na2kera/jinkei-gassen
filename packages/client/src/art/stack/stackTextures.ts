@@ -7,7 +7,7 @@
 import Phaser from 'phaser';
 import { ANGLES, type Geom } from './bake.ts';
 import type { FromWorker, ToWorker } from './bakeWorker.ts';
-import { BakeQueue, BATTLE_SCALE, SET_IDS, setSheets, soldierFrameName, startupTasks, terrainAngles, terrainFrameName, terrainSheetKey, treeFrameName, treeSheetKey, soldierSheetKey, wrapAngle, type BakedFrame, type BakedSheet, type SetId, type SheetSpec, type TaskSpec } from './jobs.ts';
+import { BakeQueue, BATTLE_SCALE, fightSheetKey, SET_IDS, setSheets, soldierFrameName, startupTasks, terrainAngles, terrainFrameName, terrainSheetKey, treeFrameName, treeSheetKey, soldierSheetKey, wrapAngle, type BakedFrame, type BakedSheet, type SetId, type SheetSpec, type TaskSpec } from './jobs.ts';
 import type { ModelId, TreeId } from './parts.ts';
 import type { PropId, TerrainGroup } from './props.ts';
 import { SheetBook } from './sheetBook.ts';
@@ -94,6 +94,8 @@ class StackTextures {
     importMsMax: 0,
     importMsTotal: 0,
     fallbackDraws: 0,
+    /** 戦う姿勢の絵がまだで、立った絵で代えた回数（design §17.3） */
+    fightFallbackDraws: 0,
     dropped: 0,
     mainSteps: 0,
     mainStepMsMax: 0,
@@ -198,6 +200,21 @@ class StackTextures {
     return { ...dep, display: BATTLE_SCALE, fallback: true };
   }
 
+  /**
+   * 戦う姿勢の 1 コマ（pose はコマの番号。4 から。design §17.3）。戦う姿勢の絵がまだなら、同じ型・同じ向きの戦闘の歩くコマ 0（立った絵）を返し、
+   * 代わりの絵を返した回数を数える（踏み込みだけになる）。それもなければ battle() と同じ代わり
+   */
+  fight(model: ModelId, team: 0 | 1, pose: number, angle: number): FrameRef | null {
+    const sheet = this.ready.get(fightSheetKey(model));
+    if (sheet) {
+      const name = soldierFrameName(team, pose, wrapAngle(angle));
+      const info = sheet.frames.get(name);
+      if (info) return { key: sheet.key, frame: name, sheet, info, display: 1, fallback: false };
+    }
+    this.stats.fightFallbackDraws++;
+    return this.battle(model, team, 0, angle);
+  }
+
   /** 木の 1 コマ（その大きさの揃いがなければ null） */
   tree(scale: number, tree: TreeId, angle: number): FrameRef | null {
     const sheet = this.ready.get(treeSheetKey(scale));
@@ -260,6 +277,7 @@ class StackTextures {
       lastSheetAt: round1(Math.max(...all.map((s) => s.readyAt))),
       setReadyAt: Object.fromEntries(SET_IDS.map((set) => [set, this.isReady(set) ? round1(Math.max(...setSheets(set).map((s) => this.ready.get(s.key)!.readyAt))) : null])),
       fallbackDraws: this.stats.fallbackDraws,
+      fightFallbackDraws: this.stats.fightFallbackDraws,
       dropped: this.stats.dropped,
       releases: this.stats.releases,
       imports: this.stats.imports,

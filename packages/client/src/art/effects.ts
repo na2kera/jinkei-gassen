@@ -70,7 +70,23 @@ const MAX_PARTICLES = 160;
 const MAX_ARROWS = 60;
 
 /** 演出ごとの回数（開発用の口で、演出が出ていることを確かめるため） */
-export const effectCounts = { spark: 0, dust: 0, impact: 0, arrow: 0, fallen: 0 };
+export const effectCounts = {
+  spark: 0,
+  dust: 0,
+  impact: 0,
+  arrow: 0,
+  fallen: 0,
+  /** 兵が減って体が消えたときの倒れた兵（全滅の fallen と分ける。design §17.8） */
+  lossFall: 0,
+  /** 突く部隊が突き切った回数（部隊ごと。design §17.4） */
+  strike: 0,
+  /** 火花を、攻めた側が突き切ったコマに合わせて出した回数と、待ちの上限で出した回数（design §17.7） */
+  sparkOnStrike: 0,
+  sparkWaited: 0,
+  /** 弓兵の一斉射を放った回数と、取り消した回数（design §17.5） */
+  volley: 0,
+  volleyCancel: 0,
+};
 
 export class Effects {
   private readonly g: Phaser.GameObjects.Graphics;
@@ -129,9 +145,10 @@ export class Effects {
     this.arrows.push({ from, to, peak: d * ARROW_PEAK, born: now, life });
   }
 
-  /** 全滅した部隊の兵が、その場に倒れて少しのあいだ残る */
-  fall(centers: { x: number; y: number }[], team: 0 | 1, now: number): void {
-    effectCounts.fallen++;
+  /** 全滅した部隊の兵（kind が loss なら、兵が減って消えた体。design §17.8）が、その場に倒れて少しのあいだ残る */
+  fall(centers: readonly { x: number; y: number }[], team: 0 | 1, now: number, kind: 'destroyed' | 'loss' = 'destroyed'): void {
+    if (kind === 'loss') effectCounts.lossFall++;
+    else effectCounts.fallen++;
     centers.forEach((c, i) => this.fallen.push({ x: c.x, y: c.y, wide: i % 2 === 0, team, born: now, life: 900 + i * 60 }));
   }
 

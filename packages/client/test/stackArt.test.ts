@@ -12,8 +12,8 @@ import vm from 'node:vm';
 import { abgr, ANGLES, bakeGeom, bakeOne, colorTable, sheetLayout, TEX_MAX } from '../src/art/stack/bake.ts';
 import { carve, makeModel, voxelCount, type Model } from '../src/art/stack/carve.ts';
 import { buildHeight, heightAt, HILL_MAX } from '../src/art/stack/height.ts';
-import { BakeQueue, BATTLE_SCALE, revealAngles, setSheets, startupTasks, soldierFrameName, treeFrameName, type BakedSheet, type SetId, type TaskSpec } from '../src/art/stack/jobs.ts';
-import { centerOf, colorsFor, dimsOf, MODEL_IDS, modelParts, TREE_DIMS, TREE_IDS, treeParts, WALK_FRAMES, type ModelId } from '../src/art/stack/parts.ts';
+import { BakeQueue, BATTLE_SCALE, fightSheetKey, revealAngles, setSheets, startupTasks, soldierFrameName, treeFrameName, type BakedSheet, type SetId, type TaskSpec } from '../src/art/stack/jobs.ts';
+import { ADDED_PARTS, centerOf, colorsFor, dimsOf, FIGHT_MODEL_IDS, MODEL_IDS, modelParts, POSE_FRAMES, TREE_DIMS, TREE_IDS, treeParts, WALK_FRAMES, type Entry, type ModelId } from '../src/art/stack/parts.ts';
 import { countFor, modelFor, slotOffset } from '../src/art/stack/squad.ts';
 import { ART, COLOR, SIDE_COLOR, TERRAIN } from '../src/art/palette.ts';
 
@@ -112,13 +112,27 @@ function protoModel(id: ModelId, f: number): { R: number; H: number } {
 /** 試作の角度の番号（72 刻み）。こちらの番号 a（N 刻み）と同じ向き */
 const to72 = (a: number): number => (a * 72) / ANGLES;
 
+/** 試作にない部品（将の腰の刀。design §17.2）を除いた、歩くコマ f の部品の並び（試作と比べるため） */
+const protoParts = (id: ModelId, f: number): Entry[] => modelParts(id, f).filter(([p]) => !ADDED_PARTS.has(p));
+/** 試作にない部品を足した型（将・旗を背負った将）。この 2 つは、絵の画素を試作と比べず、部品を除いて焼いた絵を比べる */
+const CHANGED: ReadonlySet<ModelId> = new Set(MODEL_IDS.filter((id) => [0, 1, 2, 3].some((f) => protoParts(id, f).length !== modelParts(id, f).length)));
+
+/** こちらの削り出しと焼き方で、試作にない部品を除いた型の 1 コマを焼く（枠は、除いた 4 コマの型から） */
+function ownFrameWithoutAdded(id: ModelId, f: number, a: number, s: number, team: 0 | 1): Uint32Array {
+  const ms = [0, 1, 2, 3].map((w) => makeModel(dimsOf(id), carve(dimsOf(id), protoParts(id, w), id), centerOf(id)));
+  const g = bakeGeom(Math.max(...ms.map((m) => m.R)), Math.max(...ms.map((m) => m.H)), s);
+  const buf = new Uint32Array(g.fw * g.fh);
+  bakeOne(buf, g.fw, 0, 0, g, ms[f]!, (a / ANGLES) * Math.PI * 2, s, colorTable(team), new Int32Array(g.fw * g.fh));
+  return buf;
+}
+
 // ---- 試作と同じ絵 ----
 
 test('S1 削り出し：8 つの型 × 歩く 4 コマと木 2 種の箱が、試作と同じ', { skip: SKIP_PROTO }, () => {
   const P = PROTO!;
   for (const id of MODEL_IDS)
     for (let f = 0; f < WALK_FRAMES; f++) {
-      const mine = carve(dimsOf(id), modelParts(id, f), `${id} ${f}`);
+      const mine = carve(dimsOf(id), protoParts(id, f), `${id} ${f}`);
       const theirs = P.carve(id === 'cavalry' ? P.HORSE : P.HUMAN, P.modelParts(id, f), id);
       assert.equal(mine.length, theirs.length);
       for (let i = 0; i < mine.length; i++) assert.equal(mine[i] ? String.fromCharCode(mine[i]!) : null, theirs[i], `${id} ${f} ${i}`);
@@ -133,7 +147,8 @@ test('S2 戦闘の揃い（0.84）：8 つの型 × 両軍 × 歩く 4 コマ ×
       for (let f = 0; f < WALK_FRAMES; f++)
         for (let a = 0; a < ANGLES; a++) {
           const want = protoFrame(models, models[f], to72(a), BATTLE_SCALE, team);
-          assert.equal(hash(crop(s, soldierFrameName(team, f, a))), hash(want), `${id} 軍${team} コマ${f} 角度${a}`);
+          const got = CHANGED.has(id) ? ownFrameWithoutAdded(id, f, a, BATTLE_SCALE, team) : crop(s, soldierFrameName(team, f, a));
+          assert.equal(hash(got), hash(want), `${id} 軍${team} コマ${f} 角度${a}`);
         }
   }
 });
@@ -141,6 +156,17 @@ test('S2 戦闘の揃い（0.84）：8 つの型 × 両軍 × 歩く 4 コマ ×
 test('S3 配置・公開の揃い（大きさ 1）：試作の同じ向きの絵と画素まで同じ', { skip: SKIP_PROTO }, () => {
   for (const id of MODEL_IDS) {
     const m0 = protoModel(id, 0);
+    // 将・旗を背負った将は、腰の刀を除いて焼いた絵を比べる（配置・公開の揃いの枠は、コマ 0 の型だけから決まる）
+    if (CHANGED.has(id)) {
+      const m = makeModel(dimsOf(id), carve(dimsOf(id), protoParts(id, 0), id), centerOf(id));
+      const g = bakeGeom(m.R, m.H, 1);
+      for (const [a, team] of [[0, 0], [ANGLES / 2, 1], ...revealAngles().map((x) => [x, 0]), ...revealAngles().map((x) => [(x + ANGLES / 2) % ANGLES, 1])] as const) {
+        const buf = new Uint32Array(g.fw * g.fh);
+        bakeOne(buf, g.fw, 0, 0, g, m, (a / ANGLES) * Math.PI * 2, 1, colorTable(team as 0 | 1), new Int32Array(g.fw * g.fh));
+        assert.equal(hash(buf), hash(protoFrame([m0], m0, to72(a), 1, team as 0 | 1)), `${id} 刀を除いて ${a} 軍${team}`);
+      }
+      continue;
+    }
     const dep = SHEETS.get(`stk-deploy-${id}`)!;
     assert.equal(hash(crop(dep, soldierFrameName(0, 0, 0))), hash(protoFrame([m0], m0, 0, 1, 0)), `${id} 配置 自軍`);
     assert.equal(hash(crop(dep, soldierFrameName(1, 0, ANGLES / 2))), hash(protoFrame([m0], m0, 36, 1, 1)), `${id} 配置 敵軍`);
@@ -218,7 +244,9 @@ test('S7 焼いた絵が、試作と一致したときの絵のまま（画素�
 
 test('S8 型の箱の数が決まった値（削り出しが変わっていない）', () => {
   const counts: Record<string, number[]> = {};
-  for (const id of MODEL_IDS) counts[id] = [0, 1, 2, 3].map((f) => voxelCount(makeModel(dimsOf(id), carve(dimsOf(id), modelParts(id, f), id), centerOf(id))));
+  // 歩く 4 コマと、戦う姿勢のコマ（design §17.2）
+  for (const id of MODEL_IDS)
+    counts[id] = Array.from({ length: WALK_FRAMES + POSE_FRAMES[id] }, (_, f) => voxelCount(makeModel(dimsOf(id, f), carve(dimsOf(id, f), modelParts(id, f), id), centerOf(id, f))));
   counts['tree'] = TREE_IDS.map((v) => voxelCount(makeModel(TREE_DIMS, carve(TREE_DIMS, treeParts(v), 'tree'))));
   assert.deepEqual(counts, JSON.parse(fs.readFileSync(new URL('./stackArt.voxels.json', import.meta.url), 'utf8')));
 });
@@ -246,14 +274,16 @@ test('S11 敵軍の絵は、自軍の絵の陣営の 3 色を置き換えただ�
   const t0 = colorTable(0);
   const t1 = colorTable(1);
   for (const ch of 'abd') swap.set(t0[ch.charCodeAt(0)]!, t1[ch.charCodeAt(0)]!);
-  for (const id of MODEL_IDS) {
-    const s = SHEETS.get(`stk-battle-${id}`)!;
-    for (const f of [0, 3]) for (const a of [0, 7, 20]) {
+  const check = (s: BakedSheet, frames: readonly number[]): void => {
+    for (const f of frames) for (const a of [0, 7, 20]) {
       const own = crop(s, soldierFrameName(0, f, a));
       const enemy = crop(s, soldierFrameName(1, f, a));
       for (let i = 0; i < own.length; i++) assert.equal(enemy[i], swap.get(own[i]!) ?? own[i]);
     }
-  }
+  };
+  for (const id of MODEL_IDS) check(SHEETS.get(`stk-battle-${id}`)!, [0, 3]);
+  // 戦う姿勢の絵（design §17.3）
+  for (const id of FIGHT_MODEL_IDS) check(SHEETS.get(fightSheetKey(id))!, Array.from({ length: POSE_FRAMES[id] }, (_, k) => WALK_FRAMES + k));
 });
 
 // ---- 枚数・大きさ・範囲 ----
@@ -265,11 +295,13 @@ test('S12 揃いごとの焼く枚数・持つ枚数・絵の大きさが design
   assert.equal(sum(by('deploy'), (s) => s.frames.length), 16);
   assert.equal(sum(by('reveal'), (s) => s.baked), 208);
   assert.equal(sum(by('reveal'), (s) => s.frames.length), 208);
-  assert.equal(sum(by('battle'), (s) => s.baked), 1152);
-  assert.equal(sum(by('battle'), (s) => s.frames.length), 2304);
+  // 歩く絵 1,152 / 2,304 ＋ 戦う姿勢の絵 504 / 1,008（design §17.3）
+  assert.equal(sum(by('battle'), (s) => s.baked), 1152 + 504);
+  assert.equal(sum(by('battle'), (s) => s.frames.length), 2304 + 1008);
+  assert.equal(sum(by('battle').filter((s) => s.key.endsWith('-fight')), (s) => s.frames.length), 1008);
   assert.equal(sum(by('tree'), (s) => s.baked), 288);
   assert.equal(sum(by('tree'), (s) => s.frames.length), 288);
-  for (const s of by('battle')) {
+  for (const s of by('battle').filter((x) => !x.key.endsWith('-fight'))) {
     assert.ok(s.w >= 2034 && s.w <= 2048, `${s.key} 幅 ${s.w}`);
     assert.ok(s.h >= 129 && s.h <= 200, `${s.key} 高さ ${s.h}`);
   }
@@ -279,9 +311,10 @@ test('S12 揃いごとの焼く枚数・持つ枚数・絵の大きさが design
     const l = sheetLayout(s.g, s.frames.length);
     assert.deepEqual([l.w, l.h], [s.w, s.h]);
   }
-  // 画素 1 枚ぶんの量（MB。design §14.3 の表：戦闘 9.7・公開 1.0・配置 0.1・木 0.7）
-  const mb = (set: SetId): number => Math.round(sum(by(set), (s) => s.w * s.h * 4) / 1e5) / 10;
-  assert.deepEqual([mb('battle'), mb('reveal'), mb('deploy'), mb('tree')], [9.7, 1.0, 0.1, 0.7]);
+  // 画素 1 枚ぶんの量（MB。design §14.3 の表：戦闘 18.1（歩く絵 9.7 ＋ 戦う姿勢の絵 8.4）・公開 1.1（将の腰の刀で、将の枠が広がった）・配置 0.1・木 0.7）
+  const mb = (ss: BakedSheet[]): number => Math.round(sum(ss, (s) => s.w * s.h * 4) / 1e5) / 10;
+  const fight = by('battle').filter((s) => s.key.endsWith('-fight'));
+  assert.deepEqual([mb(by('battle')), mb(by('battle').filter((s) => !fight.includes(s))), mb(fight), mb(by('reveal')), mb(by('deploy')), mb(by('tree'))], [18.1, 9.7, 8.4, 1.1, 0.1, 0.7]);
 });
 
 test('S13 焼いた絵の実際の範囲（大きさ 1・コマ 0・上向きと下向き）が design §14.2 の表と合う', () => {
@@ -315,7 +348,7 @@ test('S14 枠の大きさ：試作と同じ式（bakeGeom）', { skip: SKIP_PROT
 
 // ---- 仕事の列 ----
 
-test('J1 起動のときの列の順（配置 → 木 1 → 削り出し → 戦闘（型の順）→ 木のほかの大きさ）', () => {
+test('J1 起動のときの列の順（配置 → 木 1 → 削り出し → 戦闘（型の順）→ 戦う姿勢（型の順）→ 木のほかの大きさ）', () => {
   const order: string[] = [];
   const q = new BakeQueue((s) => order.push(s.key));
   q.push(startupTasks());
@@ -324,10 +357,12 @@ test('J1 起動のときの列の順（配置 → 木 1 → 削り出し → 戦
     ...MODEL_IDS.map((m) => `stk-deploy-${m}`),
     'stk-tree-1.00',
     ...MODEL_IDS.map((m) => `stk-battle-${m}`),
+    ...FIGHT_MODEL_IDS.map((m) => fightSheetKey(m)),
     'stk-tree-0.65',
     'stk-tree-0.79',
     'stk-tree-0.94',
   ]);
+  // 兵 8 × 歩く 4 コマ ＋ 木 2（戦う姿勢の型 14 は、その 1 枚を焼き終えるたびに捨てる。design §17.3）
   assert.equal(q.modelCount, 32 + 2);
   q.dropModels();
   assert.equal(q.modelCount, 0);
@@ -495,4 +530,54 @@ test('Q4 配置の画面（縮み 1）で、左右の隣のマスの部隊の絵
       }
   if (process.env.JG_VERBOSE) console.log(`横の重なりの最大 ${worst.toFixed(2)}px`);
   assert.ok(worst <= 2, `横の重なり ${worst.toFixed(2)}px`);
+});
+
+// ---- 戦う姿勢の絵（design §17.2・§17.3） ----
+
+test('F1 戦う姿勢の絵：6 枚、型ごとのコマの数、名前（陣営|コマ|角度）、戦闘の揃い', () => {
+  assert.deepEqual([...FIGHT_MODEL_IDS], ['infantry', 'shield', 'archer', 'cavalry', 'general', 'generalF']);
+  for (const id of FIGHT_MODEL_IDS) {
+    const s = SHEETS.get(fightSheetKey(id));
+    assert.ok(s, id);
+    assert.equal(s.set, 'battle');
+    assert.equal(s.scale, BATTLE_SCALE);
+    const names = new Set(s.frames.map((f) => f.name));
+    assert.equal(names.size, 2 * POSE_FRAMES[id] * ANGLES);
+    for (const team of [0, 1] as const) for (let k = 0; k < POSE_FRAMES[id]; k++) for (let a = 0; a < ANGLES; a++) assert.ok(names.has(soldierFrameName(team, WALK_FRAMES + k, a)));
+    // 焼くのは自軍の分だけ（敵軍は写し）
+    assert.equal(s.baked, POSE_FRAMES[id] * ANGLES);
+  }
+  // 幟の護衛には戦う姿勢がない
+  assert.equal(SHEETS.has(fightSheetKey('guardA')), false);
+  assert.throws(() => modelParts('guardA', WALK_FRAMES));
+  assert.throws(() => modelParts('infantry', WALK_FRAMES + POSE_FRAMES.infantry));
+});
+
+test('F2 戦う姿勢の広げた箱で立てる点は、ふだんの箱と同じ体の点（姿勢を切り替えても兵が跳ばない）', () => {
+  // 歩くコマ 0 の部品を、広げた箱へ同じだけずらして置き、同じ枠で焼くと、画素まで同じになる
+  for (const id of FIGHT_MODEL_IDS) {
+    const f = WALK_FRAMES;
+    const base = makeModel(dimsOf(id), carve(dimsOf(id), modelParts(id, 0), id), centerOf(id));
+    const pad = { x: (dimsOf(id, f).W - dimsOf(id).W) / 2, y: (dimsOf(id, f).D - dimsOf(id).D) / 2 };
+    const moved = modelParts(id, 0).map(([p, x, y, z]): Entry => [p, x + pad.x, y + pad.y, z]);
+    const wide = makeModel(dimsOf(id, f), carve(dimsOf(id, f), moved, id), centerOf(id, f));
+    const g = bakeGeom(Math.max(base.R, wide.R), base.H, BATTLE_SCALE);
+    for (const a of [0, 5, 13, 22, 31]) {
+      const b1 = new Uint32Array(g.fw * g.fh);
+      const b2 = new Uint32Array(g.fw * g.fh);
+      bakeOne(b1, g.fw, 0, 0, g, base, (a / ANGLES) * Math.PI * 2, BATTLE_SCALE, colorTable(0), new Int32Array(g.fw * g.fh));
+      bakeOne(b2, g.fw, 0, 0, g, wide, (a / ANGLES) * Math.PI * 2, BATTLE_SCALE, colorTable(0), new Int32Array(g.fw * g.fh));
+      assert.equal(hash(b2), hash(b1), `${id} 角度 ${a}`);
+    }
+  }
+});
+
+test('F3 戦う姿勢の絵は歩く絵と別の絵で、枠は歩く絵の枠より小さくない（歩く絵の大きさが変わらないことは S7・S12 で見る）', () => {
+  for (const id of FIGHT_MODEL_IDS) {
+    const walk = SHEETS.get(`stk-battle-${id}`)!;
+    const fight = SHEETS.get(fightSheetKey(id))!;
+    // 槍や刀が前へ出るぶん、枠は歩く絵より大きいか同じ
+    assert.ok(fight.g.fw >= walk.g.fw && fight.g.fh >= walk.g.fh, id);
+    assert.ok(fight.w <= TEX_MAX && fight.h <= TEX_MAX, id);
+  }
 });

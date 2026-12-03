@@ -20,7 +20,8 @@ import {
   type UnitView,
 } from '@jinkei/engine';
 import Phaser from 'phaser';
-import { arrowLife, Effects } from '../art/effects.ts';
+import { arrowLife, effectCounts, Effects } from '../art/effects.ts';
+import { countFor, unitStruck } from '../art/stack/squad.ts';
 import { drawFieldFrame } from '../art/field.ts';
 import { Forest, Ground, Scenery } from '../art/stack/ground.ts';
 import { fieldHeight } from '../art/stack/height.ts';
@@ -48,6 +49,7 @@ import { pickSquad } from '../battle/pick.ts';
 import { nextView, type ViewMode } from '../battle/viewMode.ts';
 import { followInspect, type Inspect } from '../battle/inspect.ts';
 import { FrameInterpolator, type UnitSample } from '../battle/interp.ts';
+import { SparkCue, StrikeTracker, VolleyPlanner, type FightUnit, type Relation, type SparkOut, type VolleyOut } from '../battle/fight.ts';
 import { debug, pushCapped } from '../debug.ts';
 import { battlePanel, battleReserveButtons, CELL, getLayout, LAYOUT_EVENT, tutorialLine, tutorialNext, type Rect } from '../layout.ts';
 import { reserveNoticeAt, summonShown } from '../battle/reserveUi.ts';
@@ -73,10 +75,6 @@ const ANNOUNCE_MS = 2000;
 const WAVE_MS = 900;
 /** 決着の表示を出してから結果の画面へ移るまで（ミリ秒） */
 const END_DELAY_MS = 2200;
-/** これより遠い相手への攻撃は弓とみなし、矢を飛ばす（マス）。engine の近接の距離 1.05（design §3.5）に少し余裕を足す */
-const MELEE_DIST = 1.3;
-/** 門を攻めるときの近接の距離（engine は 1.6。少し余裕を足す） */
-const GATE_MELEE_DIST = 1.7;
 /** 「やめる」を2回押すまでの猶予（ミリ秒）。押し間違いで戦いが消えないよう、1回目は確かめるだけにする */
 const QUIT_ARM_MS = 2500;
 
@@ -164,8 +162,26 @@ export class BattleScene extends Phaser.Scene {
   /** 描く刻みが追いつくまで待っている出来事（場面より先に届くので、絵と合わせて出す） */
   private pendingEvents: BattleEvent[] = [];
   private waveUntil = new Map<number, number>();
-  private nextShot = new Map<number, number>();
-  private nextSpark = new Map<number, number>();
+  /** リズムの時計（実時間 × 倍速を足したもの）と、前のコマの値（design §17.4） */
+  private beat = 0;
+  private prevBeat = 0;
+  /** 近接の攻めの関係と、短い途切れの保ち（design §17.4） */
+  private readonly strikes = new StrikeTracker();
+  /** 火花と音を突きに合わせる（design §17.7） */
+  private readonly sparks = new SparkCue();
+  private readonly sparkOut: SparkOut = { fire: [], onStrike: [] };
+  /** いまの攻めの関係・突く部隊・このコマで突き切った部隊（毎コマ使い回す） */
+  private readonly relations: Relation[] = [];
+  private readonly striking = new Set<number>();
+  private readonly struck = new Set<number>();
+  /** 最新の場面の部隊を番号で引く表 */
+  private readonly viewById = new Map<number, UnitView>();
+  /** 弓兵の一斉射の予定（design §17.5） */
+  private readonly volleys = new VolleyPlanner();
+  private readonly volleyOut: VolleyOut = { fired: [], planned: [], cancelled: 0 };
+  /** 一斉射に渡す、描いている位置の部隊（物は使い回す） */
+  private readonly fightUnits: FightUnit[] = [];
+  private readonly fightById = new Map<number, { -readonly [K in keyof FightUnit]: FightUnit[K] }>();
   private readonly byId = new Map<number, UnitSample>();
   private ended = false;
   private endShownAt = 0;
@@ -242,8 +258,13 @@ export class BattleScene extends Phaser.Scene {
     this.reserveNotices = [];
     this.pendingEvents = [];
     this.waveUntil = new Map();
-    this.nextShot = new Map();
-    this.nextSpark = new Map();
+    this.beat = 0;
+    this.prevBeat = 0;
+    this.strikes.clear();
+    this.sparks.clear();
+    this.viewById.clear();
+    this.fightById.clear();
+    this.volleys.clear();
     this.ended = false;
     this.endShownAt = 0;
     this.summary = null;
@@ -547,6 +568,10 @@ export class BattleScene extends Phaser.Scene {
   private onFrame(frame: BattleFrame): void {
     const first = !this.interp.latest;
     this.interp.push(frame);
+    // 近接の攻めの関係は、届いた場面ごとに覚える（描く前に何枚もまとめて届いても、刻みを飛ばさない。design §17.4）
+    this.viewById.clear();
+    for (const u of frame.view.units) this.viewById.set(u.id, u);
+    this.strikes.observe(frame.view.tick, frame.view.units, this.viewById, frame.view.gate ?? null);
     if (first) {
       this.totalOrders = MAX_ORDERS;
       // build のときは場面がまだないので、ここで部隊の絵を作る
@@ -760,6 +785,9 @@ export class BattleScene extends Phaser.Scene {
   override update(_time: number, delta: number): void {
     if (!this.source && !this.summary) return;
     this.interp.advance(delta, this.speed);
+    // リズムの時計は、実時間 × 倍速を足していく（倍速を切り替えても飛ばない。design §17.4）
+    this.prevBeat = this.beat;
+    this.beat += delta * this.speed;
     this.render();
     if (this.tutorial) {
       this.syncTutorial();
@@ -775,7 +803,8 @@ export class BattleScene extends Phaser.Scene {
     const tick = this.interp.tick;
     const samples = this.interp.sample();
     this.flushEvents(samples, now);
-    const fighting = this.findFights(samples, now);
+    this.findFights(samples, now);
+    this.stepVolleys(this.striking, now);
     // いま描いている部隊（全滅して消えた部隊を除く）
     const drawn: { id: number; x: number; y: number; s: UnitSample }[] = [];
     for (const s of samples) {
@@ -796,7 +825,7 @@ export class BattleScene extends Phaser.Scene {
         if (!this.routStart.has(u.id)) this.routStart.set(u.id, frame.tick);
         rout = Math.max(0.01, Math.min(1, (tick - (this.routStart.get(u.id) ?? tick)) / ROUT_TICKS));
       }
-      sprite.apply({
+      const lost = sprite.apply({
         wx: s.x,
         wy: s.y,
         fx: s.fx,
@@ -806,11 +835,15 @@ export class BattleScene extends Phaser.Scene {
         rout,
         highlight: this.isTargeted(u),
         moving: s.moving,
-        fighting: fighting.has(u.id),
+        strike: this.striking.has(u.id),
+        beat: this.beat,
+        volleyAt: this.volleys.at(u.id),
         time: now,
         order: u.status === 'active' ? u.order : null,
         bounds: this.fv.uiBounds(this.area),
       });
+      // 兵が減って体が消えたら、その場に倒れた兵を残す（design §17.8）
+      if (lost.length > 0) this.effects?.fall(lost, u.side === this.viewer ? 0 : 1, now, 'loss');
       drawn.push({ id: u.id, x: s.x, y: s.y, s });
     }
     // 押している部隊の数字の箱（battle/inspect.ts）
@@ -819,7 +852,6 @@ export class BattleScene extends Phaser.Scene {
     const inspected = follow.shown?.s ?? null;
     // 兵・木・棒を、前後の値の順（奥のものから）に並べ直す（毎コマ）
     this.soldierLayer.sort('depth');
-    this.shootArrows(samples, now);
     this.syncGate(now, true);
     this.effects?.update(now, this.fv);
     this.drawTime(frame);
@@ -831,37 +863,61 @@ export class BattleScene extends Phaser.Scene {
   }
 
   /**
-   * 場面の attacking（その刻みに実際に攻撃した相手）から、近接で戦っている部隊を探し、ぶつかる所に火花と土煙を出す。
-   * 相手が近接の距離にいる攻撃を近接とみなす（遠い相手への攻撃は弓なので、shootArrows で矢を飛ばす）。
-   * 攻撃した側と、された側の両方を「戦っている」として、前列を突く動きを付ける。
+   * 近接の攻めの関係（攻めた側 → 相手）を、最新の場面と覚えた関係から作り（design §17.4。battle/fight.ts）、突く部隊を striking に入れる。
+   * 攻撃された側は入れない（突くのは攻めた側だけ）。遠い相手への攻撃は弓なので、stepVolleys で矢を飛ばす。
+   * 組ごとに火花と土煙と音を出す：出す番になったら、その組で攻めた側の兵が突き切ったコマに合わせて出す（design §17.7）
    */
-  private findFights(samples: UnitSample[], now: number): Set<number> {
-    const fighting = new Set<number>();
+  private findFights(samples: UnitSample[], now: number): void {
     const byId = this.sampleIndex(samples);
-    const gate = this.interp.latest?.view.gate;
-    for (const a of samples) {
-      const target = a.view.attacking;
-      if (target === null || a.view.status !== 'active') continue;
-      // 門を攻めているときは、門の位置を相手にする（門は units に入っていない。少し離れた所からも攻められる）
-      const unit = byId.get(target);
-      const isGate = !unit && !!gate && gate.id === target;
-      const b = unit ?? (isGate && gate ? { x: gate.x, y: gate.y, view: { id: gate.id } } : null);
-      if (!b || Math.hypot(a.x - b.x, a.y - b.y) > (isGate ? GATE_MELEE_DIST : MELEE_DIST)) continue;
-      fighting.add(a.view.id);
-      if (unit) fighting.add(unit.view.id);
-      if (this.ended) continue;
-      const key = Math.min(a.view.id, b.view.id) * 1000 + Math.max(a.view.id, b.view.id);
-      if (now < (this.nextSpark.get(key) ?? 0)) continue;
-      this.nextSpark.set(key, now + (350 + Math.random() * 500) / this.speed);
+    this.fightUnits.length = 0;
+    for (const s of samples) {
+      const v = s.view;
+      let u = this.fightById.get(v.id);
+      if (!u) this.fightById.set(v.id, (u = { id: v.id, x: 0, y: 0, status: 'active', attacking: null, order: null }));
+      u.x = s.x;
+      u.y = s.y;
+      u.status = v.status;
+      u.attacking = v.attacking;
+      u.order = v.order;
+      this.fightUnits.push(u);
+    }
+    this.relations.length = 0;
+    this.striking.clear();
+    this.struck.clear();
+    const frame = this.interp.latest;
+    if (!frame) return;
+    const gate = frame.view.gate ?? null;
+    this.strikes.relations(frame.view.tick, frame.view.units, this.viewById, gate, this.relations);
+    for (const r of this.relations) {
+      this.striking.add(r.attacker);
+      // このコマで突き切ったか（部隊ごとに 1 回だけ求める）
+      const a = byId.get(r.attacker);
+      if (a && unitStruck(r.attacker, countFor(a.view.men / a.view.maxMen), this.prevBeat, this.beat)) this.struck.add(r.attacker);
+    }
+    // 突き切った回数（開発用の口）
+    effectCounts.strike += this.struck.size;
+    if (this.ended) {
+      this.sparks.clear();
+      return;
+    }
+    const out = this.sparkOut;
+    this.sparks.step(this.beat, now, this.speed, this.relations, this.struck, Math.random, out);
+    for (let i = 0; i < out.fire.length; i++) {
+      const r = out.fire[i]!;
+      const a = byId.get(r.attacker);
+      const b = r.gate ? gate : byId.get(r.target);
+      if (!a || !b) continue;
+      if (out.onStrike[i]) effectCounts.sparkOnStrike++;
+      else effectCounts.sparkWaited++;
       const pa = this.fv.toScreen(a.x, a.y);
       const pb = this.fv.toScreen(b.x, b.y);
       const mx = (pa.x + pb.x) / 2 + (Math.random() - 0.5) * 8;
       const my = (pa.y + pb.y) / 2 + (Math.random() - 0.5) * 8;
       if (Math.random() < 0.6) this.effects?.spark(mx, my, now);
       else this.effects?.dust(mx, my, now);
+      // 音は組ごとに鳴らす（いまと同じ。重なりは sfx の間引き（180ms）で 1 回になる）
       playClash();
     }
-    return fighting;
   }
 
   private sampleIndex(samples: UnitSample[]): Map<number, UnitSample> {
@@ -870,30 +926,29 @@ export class BattleScene extends Phaser.Scene {
     return this.byId;
   }
 
-  /** 場面の attacking が近接の距離より遠い部隊（弓兵）から、その相手へ矢を飛ばす */
-  private shootArrows(samples: UnitSample[], now: number): void {
-    if (this.ended) return;
-    const byId = this.byId;
-    for (const s of samples) {
-      const u = s.view;
-      const target = u.attacking;
-      if (target === null || u.status !== 'active') continue;
-      const t = byId.get(target);
-      if (!t) continue;
-      const d = Math.hypot(t.x - s.x, t.y - s.y);
-      if (d <= MELEE_DIST) continue;
-      if (now < (this.nextShot.get(u.id) ?? 0)) continue;
-      this.nextShot.set(u.id, now + (700 + Math.random() * 300) / this.speed);
-      pushCapped(debug.arrows, [u.id, target], 50);
+  /**
+   * 弓兵の一斉射（design §17.5。battle/fight.ts の VolleyPlanner）。予定はリズムの時計の上で持ち、放つ時に矢を 2 本と音を出す。
+   * 矢そのものは実時間で飛ばす
+   */
+  private stepVolleys(striking: ReadonlySet<number>, now: number): void {
+    const out = this.volleyOut;
+    out.fired.length = 0;
+    out.planned.length = 0;
+    out.cancelled = 0;
+    this.volleys.step(this.beat, this.fightUnits, this.fightById, striking, this.ended, Math.random, out);
+    effectCounts.volleyCancel += out.cancelled;
+    for (const v of out.fired) {
+      effectCounts.volley++;
+      pushCapped(debug.arrows, [v.shooter, v.target], 50);
       // 山なりの矢（decisions §24）：放つ所は射手のまん中 ±4px の地面 + 10、落ちる所は相手のまん中 ±4px の地面 + 2
       for (let i = 0; i < 2; i++) {
         const j = (): number => ((Math.random() - 0.5) * 8) / CELL;
-        const fx = s.x + j();
-        const fy = s.y + j();
-        const tx = t.x + j();
-        const ty = t.y + j();
+        const fx = v.fx + j();
+        const fy = v.fy + j();
+        const tx = v.tx + j();
+        const ty = v.ty + j();
         const life = arrowLife(Math.hypot(tx - fx, ty - fy) * CELL, this.speed);
-        this.effects?.arrow({ x: fx, y: fy, h: this.fv.ground(fx, fy) + 10 }, { x: tx, y: ty, h: this.fv.ground(tx, ty) + 2 }, now + i * 60, life);
+        this.effects?.arrow({ x: fx, y: fy, h: this.fv.ground(fx, fy) + 10 }, { x: tx, y: ty, h: this.fv.ground(tx, ty) + 2 }, now + (i * 60) / this.speed, life);
       }
       playArrow();
     }
