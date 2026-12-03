@@ -169,9 +169,17 @@ export function struckBetween(r: Rhythm, prev: number, beat: number): boolean {
   return Math.floor((beat + r.offset - edge) / r.period) > Math.floor((prev + r.offset - edge) / r.period);
 }
 
+/** rhythmOf の覚え（部隊の番号 × 3 ＋ 体の番号。毎コマ作り直さない） */
+const RHYTHMS = new Map<number, Rhythm>();
+
 /** 部隊の見えている体（0..n−1）のどれかが、このコマで突き切ったか */
 export function unitStruck(id: number, n: number, prev: number, beat: number): boolean {
-  for (let slot = 0; slot < n; slot++) if (struckBetween(rhythmOf(id, slot), prev, beat)) return true;
+  for (let slot = 0; slot < n; slot++) {
+    const key = id * 3 + slot;
+    let r = RHYTHMS.get(key);
+    if (!r) RHYTHMS.set(key, (r = rhythmOf(id, slot)));
+    if (struckBetween(r, prev, beat)) return true;
+  }
   return false;
 }
 
@@ -225,4 +233,63 @@ export function lostSlots(kind: Kind, prev: number, next: number, guardAWider = 
   if (prev === 3 && next === 2) return [0];
   if (prev === 3 && next === 1) return [0, 2];
   return [1];
+}
+
+/**
+ * 体の数の減りを見張る（design §17.8）。前の数を覚え、減って 0 にならなかったときだけ、消える体の番号を返す。
+ * 初め・隠したあと（reset）・引っぱっている間・敗走の間は、前の数を持たない（出さない）
+ */
+export class LossTracker {
+  private prev: number | null = null;
+
+  step(kind: Kind, total: number, rout: number, dragging: boolean, guardAWider: boolean): number[] {
+    const prev = this.prev;
+    const live = rout === 0 && !dragging;
+    this.prev = live ? total : null;
+    return live && prev !== null ? lostSlots(kind, prev, total, guardAWider) : [];
+  }
+
+  reset(): void {
+    this.prev = null;
+  }
+}
+
+/** 体のまん中と絵の大きさ */
+export interface BodyCenter {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/**
+ * 隠す直前に見えていた兵の、体のまん中（design §17.8）。全滅の出来事を出す前に部隊の絵がもう隠れていることがあるので、そのときに使う。
+ * 入れ物は使い回す
+ */
+export class SeenCenters {
+  private readonly buf: BodyCenter[] = [0, 1, 2].map(() => ({ x: 0, y: 0, w: 0, h: 0 }));
+  private n = 0;
+
+  /** 体のうち、見えている体だけを覚える（1 つもなければ空。敗走で兵が 0 になっていたら、倒れた兵を出さない） */
+  record(bodies: readonly { readonly img: { readonly visible: boolean }; readonly x: number; readonly y: number; readonly up: number; readonly down: number; readonly left: number; readonly right: number }[]): void {
+    let n = 0;
+    for (const b of bodies) {
+      if (!b.img.visible || n >= this.buf.length) continue;
+      const c = this.buf[n++]!;
+      c.x = b.x;
+      c.y = b.y - b.up / 2;
+      c.w = b.left + b.right;
+      c.h = b.up + b.down;
+    }
+    this.n = n;
+  }
+
+  clear(): void {
+    this.n = 0;
+  }
+
+  /** 覚えている位置（写しを返す） */
+  get(): BodyCenter[] {
+    return this.buf.slice(0, this.n).map((c) => ({ ...c }));
+  }
 }

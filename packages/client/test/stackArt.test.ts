@@ -572,7 +572,7 @@ test('F2 戦う姿勢の広げた箱で立てる点は、ふだんの箱と同�
   }
 });
 
-test('F3 戦う姿勢の絵の枠は、歩く絵の枠と別（歩く絵の大きさを変えない）', () => {
+test('F3 戦う姿勢の絵は歩く絵と別の絵で、枠は歩く絵の枠より小さくない（歩く絵の大きさが変わらないことは S7・S12 で見る）', () => {
   for (const id of FIGHT_MODEL_IDS) {
     const walk = SHEETS.get(`stk-battle-${id}`)!;
     const fight = SHEETS.get(fightSheetKey(id))!;

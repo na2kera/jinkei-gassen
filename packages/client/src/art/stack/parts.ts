@@ -236,7 +236,7 @@ export const POSE_FRAMES: Readonly<Record<ModelId, number>> = { infantry: 2, shi
 /** 戦う姿勢のある型 */
 export const FIGHT_MODEL_IDS: readonly ModelId[] = MODEL_IDS.filter((id) => POSE_FRAMES[id] > 0);
 /** 姿勢のコマの番号（構え・突き。弓兵の近接は 振り上げ・叩く、弓兵の一斉射は 引く・放つ） */
-export const POSE = { ready: 4, strike: 5, draw: 4, loose: 5, raise: 6, smash: 7 } as const;
+export const POSE = { ready: WALK_FRAMES, strike: WALK_FRAMES + 1, draw: WALK_FRAMES, loose: WALK_FRAMES + 1, raise: WALK_FRAMES + 2, smash: WALK_FRAMES + 3 } as const;
 /** 姿勢の型の箱を、左右・前後に広げる量（槍や刀が体の前へ出るため）。立てる中心は、ふだんと同じ体の点 */
 const POSE_PAD = { x: 4, y: 10 } as const;
 
@@ -287,25 +287,62 @@ function humanBody(): Entry[] {
   ];
 }
 
+// 装具（ふだんの型と戦う姿勢で同じもの。並びの順は、試作と比べるテストのため変えない）
+const HELM: readonly Entry[] = [
+  [P.helm, 7, 7, 15],
+  [P.neckGuard, 7, 12, 13],
+];
+const INFANTRY_HELM: readonly Entry[] = [...HELM, [P.spike, 9, 9, 18]];
+const SHIELD_HELM: readonly Entry[] = [...HELM, [P.ridge, 9, 6, 17]];
+const ARCHER_HAT: readonly Entry[] = [
+  [P.headTop, 8, 8, 15],
+  [P.headTop, 8, 8, 16],
+  [P.hat, 5, 5, 17],
+];
+const QUIVER: Entry = [P.quiver, 11, 12, 7];
+const GENERAL_GEAR: readonly Entry[] = [
+  [P.cape, 6, 12, 3],
+  [P.chestGold, 8, 7, 8],
+  [P.helmGold, 7, 7, 15],
+  [P.neckGuard, 7, 12, 13],
+  [P.crest, 4, 7, 17],
+];
+/** 本陣が 1 体だけ残ったときの、将の背中の小さな旗（指物） */
+const SASHI: readonly Entry[] = [
+  [P.sashiPole, 9, 13, 8],
+  [P.poleTop, 9, 13, 27],
+  [P.sashi, 11, 13, 18],
+  [P.sashiSide, 9, 15, 18],
+];
+
 /** 人の上半身と持ち物（脚は humanLegs） */
 function humanParts(id: Exclude<ModelId, 'cavalry'>): Entry[] {
   switch (id) {
     case 'infantry':
-      return [...humanBody(), [P.helm, 7, 7, 15], [P.neckGuard, 7, 12, 13], [P.spike, 9, 9, 18], [P.spearShaft, 15, 9, 3], [P.spearTassel, 14, 8, 22], [P.spearHead, 15, 9, 25]];
+      return [...humanBody(), ...INFANTRY_HELM, [P.spearShaft, 15, 9, 3], [P.spearTassel, 14, 8, 22], [P.spearHead, 15, 9, 25]];
     case 'shield':
-      return [...humanBody(), [P.helm, 7, 7, 15], [P.neckGuard, 7, 12, 13], [P.ridge, 9, 6, 17], [P.shield, 4, 5, 1]];
+      return [...humanBody(), ...SHIELD_HELM, [P.shield, 4, 5, 1]];
     case 'archer':
-      return [...humanBody(), [P.headTop, 8, 8, 15], [P.headTop, 8, 8, 16], [P.hat, 5, 5, 17], [P.bow, 2, 6, 2], [P.quiver, 11, 12, 7]];
+      return [...humanBody(), ...ARCHER_HAT, [P.bow, 2, 6, 2], QUIVER];
     case 'general':
-      return [...humanBody(), [P.cape, 6, 12, 3], [P.chestGold, 8, 7, 8], [P.helmGold, 7, 7, 15], [P.neckGuard, 7, 12, 13], [P.crest, 4, 7, 17], ...waistSword(true)];
+      return [...humanBody(), ...GENERAL_GEAR, ...waistSword(true)];
     // 本陣が 1 体だけ残ったとき：将の背中に小さな旗（指物）。旗のない本陣にしないため
     case 'generalF':
-      return [...humanParts('general'), [P.sashiPole, 9, 13, 8], [P.poleTop, 9, 13, 27], [P.sashi, 11, 13, 18], [P.sashiSide, 9, 15, 18]];
+      return [...humanParts('general'), ...SASHI];
     case 'guardA':
-      return [...humanBody(), [P.helm, 7, 7, 15], [P.neckGuard, 7, 12, 13], [P.pole, 9, 13, 1], [P.poleTop, 9, 13, 30], [P.banner, 11, 13, 14]];
+      return [...humanBody(), ...HELM, [P.pole, 9, 13, 1], [P.poleTop, 9, 13, 30], [P.banner, 11, 13, 14]];
     case 'guardB':
-      return [...humanBody(), [P.helm, 7, 7, 15], [P.neckGuard, 7, 12, 13], [P.pole, 9, 12, 1], [P.poleTop, 9, 12, 30], [P.bannerSideL, 9, 13, 14]];
+      return [...humanBody(), ...HELM, [P.pole, 9, 12, 1], [P.poleTop, 9, 12, 30], [P.bannerSideL, 9, 13, 14]];
   }
+}
+
+/** 馬の頭と耳（dz だけ上げ下げする） */
+function horseHead(dz: number): Entry[] {
+  return [
+    [P.hHead, 6, 0, 15 + dz],
+    [P.hEar, 6, 4, 20 + dz],
+    [P.hEar, 9, 4, 20 + dz],
+  ];
 }
 
 /** 騎兵：馬の脚は、前の対と後ろの対を互い違いに出す */
@@ -325,9 +362,7 @@ function cavalryParts(f: number): Entry[] {
     [P.hBody, 4, 7, 6],
     [P.hNeck, 6, 3, 9],
     [P.hMane, 7, 4, 12],
-    [P.hHead, 6, 0, 15 - up],
-    [P.hEar, 6, 4, 20 - up],
-    [P.hEar, 9, 4, 20 - up],
+    ...horseHead(-up),
     [P.hTail, 7, 19, 4],
     [P.saddle, 3, 10, 8],
     [P.riderLeg, 2, 11, 9],
@@ -378,9 +413,7 @@ function humanPose(id: Exclude<ModelId, 'cavalry'>, k: number): Entry[] {
         ...humanCore(),
         [Q.armFwd, 5, 4, 9],
         armR,
-        [P.helm, 7, 7, 15],
-        [P.neckGuard, 7, 12, 13],
-        [P.spike, 9, 9, 18],
+        ...INFANTRY_HELM,
         [Q.spearShaftH, 15, y + 5, 8],
         [Q.spearTasselH, 14, y + 5, 6],
         [Q.spearHeadH, 15, y, 8],
@@ -392,19 +425,12 @@ function humanPose(id: Exclude<ModelId, 'cavalry'>, k: number): Entry[] {
       return [
         ...stanceLegs(),
         ...humanBody().map(([p, x, y, z]): Entry => [p, x, y + b, z]),
-        [P.helm, 7, 7 + b, 15],
-        [P.neckGuard, 7, 12 + b, 13],
-        [P.ridge, 9, 6 + b, 17],
+        ...SHIELD_HELM.map(([p, x, y, z]): Entry => [p, x, y + b, z]),
         [P.shield, 4, k === 0 ? 5 : 2, 1],
       ];
     }
     case 'archer': {
-      const hat: Entry[] = [
-        [P.headTop, 8, 8, 15],
-        [P.headTop, 8, 8, 16],
-        [P.hat, 5, 5, 17],
-        [P.quiver, 11, 12, 7],
-      ];
+      const hat: Entry[] = [...ARCHER_HAT, QUIVER];
       // 引く・放つ：左手を前へ伸ばしきり、笠の前に弓を立てる。引くときは右手を後ろへ、放つと右腕を横へ開く（残心）
       if (k <= 1) return [...stanceLegs(), ...humanCore(), [Q.armFwdLong, 5, 1, 9], k === 0 ? [Q.armBack, 13, 9, 10] : [Q.armBack, 15, 9, 10], ...hat, [P.bow, 5, 0, 2]];
       // 振り上げ：右手で弓を頭の上へ。叩く：前へ振り下ろす
@@ -413,15 +439,8 @@ function humanPose(id: Exclude<ModelId, 'cavalry'>, k: number): Entry[] {
     }
     case 'general':
     case 'generalF': {
-      const gear: Entry[] = [
-        [P.cape, 6, 12, 3],
-        [P.chestGold, 8, 7, 8],
-        [P.helmGold, 7, 7, 15],
-        [P.neckGuard, 7, 12, 13],
-        [P.crest, 4, 7, 17],
-        ...waistSword(false),
-      ];
-      const sashi: Entry[] = id === 'generalF' ? [[P.sashiPole, 9, 13, 8], [P.poleTop, 9, 13, 27], [P.sashi, 11, 13, 18], [P.sashiSide, 9, 15, 18]] : [];
+      const gear: Entry[] = [...GENERAL_GEAR, ...waistSword(false)];
+      const sashi: readonly Entry[] = id === 'generalF' ? SASHI : [];
       // 構え：右手で刀を頭の上に振りかぶる。斬る：前へ振り下ろす
       const sword: Entry[] =
         k === 0
@@ -440,7 +459,7 @@ function cavalryPose(k: number): Entry[] {
   const head = k === 0 ? 1 : -1;
   const y = k === 0 ? 0 : -5;
   const base = cavalryParts(0).filter(([p]) => p !== P.hHead && p !== P.hEar && p !== P.lance);
-  return [...base, [P.hHead, 6, 0, 15 + head], [P.hEar, 6, 4, 20 + head], [P.hEar, 9, 4, 20 + head], [Q.lanceH, 14, y, 12]];
+  return [...base, ...horseHead(head), [Q.lanceH, 14, y, 12]];
 }
 
 /** 型 id の、コマ f の部品の並び（f が 0〜3 は歩くコマ、4 からは戦う姿勢。姿勢は広げた箱の座標） */

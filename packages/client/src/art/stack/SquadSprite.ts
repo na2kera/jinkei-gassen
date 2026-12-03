@@ -14,7 +14,7 @@ import { ANGLES, SQUASH } from './bake.ts';
 import type { FrameRef } from './stackTextures.ts';
 import { stackTextures } from './stackTextures.ts';
 import { isPoseFrame } from './parts.ts';
-import { barLength, bodyAct, countFor, LUNGE_PX, lostSlots, modelFor, rhythmOf, slotOffset, WalkTracker, walkFrame, type Rhythm } from './squad.ts';
+import { barLength, bodyAct, countFor, LossTracker, LUNGE_PX, modelFor, rhythmOf, SeenCenters, slotOffset, WalkTracker, walkFrame, type BodyCenter, type Rhythm } from './squad.ts';
 
 /**
  * 部隊ごとの旗（士気の旗）を出すか（decisions §24：立体の画面では出さない。本陣の幟は絵に入っている）。
@@ -97,10 +97,10 @@ export class SquadSprite {
   private readonly walk = new WalkTracker();
   /** 体ごとのリズム（design §17.4） */
   private readonly rhythms: readonly Rhythm[];
-  /** 前の apply の体の数（敗走していないときだけ。初め・隠したあとは null。design §17.8） */
-  private prevTotal: number | null = null;
+  /** 体の数の減り（design §17.8） */
+  private readonly loss = new LossTracker();
   /** 最後に兵が見えていたコマの、体のまん中（全滅の出来事を出すときに、もう隠れていたら使う。design §17.8） */
-  private lastCenters: { x: number; y: number; w: number; h: number }[] = [];
+  private readonly seen = new SeenCenters();
   private visible = false;
   private set: SquadSet;
   private layer: Phaser.GameObjects.Container;
@@ -173,7 +173,7 @@ export class SquadSprite {
     const time = look.time ?? 0;
     const drag = look.dragAt ?? null;
     if (!this.visible || drag) this.walk.reset();
-    if (!this.visible) this.prevTotal = null;
+    if (!this.visible) this.loss.reset();
     this.visible = true;
     const dist = drag ? 0 : this.walk.update(look.wx, look.wy);
     const total0 = countFor(look.menRatio);
@@ -195,12 +195,11 @@ export class SquadSprite {
     const center = drag ?? bv.toScreen(look.wx, look.wy);
     // 兵が減って消える体（前のコマの位置。design §17.8）
     let lost: readonly { x: number; y: number }[] = NO_LOST;
-    if (!drag && look.rout === 0 && this.prevTotal !== null && total0 < this.prevTotal && total0 > 0) {
-      const slots = lostSlots(this.kind, this.prevTotal, total0, guardAWider);
+    const slots = this.loss.step(this.kind, total0, look.rout, !!drag, guardAWider);
+    if (slots.length > 0) {
       const got = slots.map((i) => this.bodies[i]).filter((b): b is Body => !!b && b.img.visible).map((b) => ({ x: b.x, y: b.y - b.up / 2 }));
       if (got.length > 0) lost = got;
     }
-    this.prevTotal = look.rout === 0 && !drag ? total0 : null;
     let missing = 0;
     this.bodies.forEach((b, slot) => {
       const total = countFor(look.menRatio);
@@ -211,16 +210,22 @@ export class SquadSprite {
       }
       const model = modelFor(this.kind, total as 1 | 2 | 3, slot, guardAWider);
       const walk = walkFrame(dist, slot, this.seed, moving);
-      // 戦う動き（design §17.6）：敗走 → 突く → 一斉射 → いつも
-      const act = strike || volleyAt !== null ? bodyAct(model, this.rhythms[slot]!, { rout: look.rout, strike, volleyAt, beat, walk }) : { frame: walk, lunge: false };
-      const ref = isPoseFrame(act.frame) ? stackTextures.fight(model, this.team, act.frame, angle) : this.frameOf(model, act.frame, angle);
+      // 戦う動き（design §17.6）：敗走 → 突く → 一斉射 → いつも（戦っていない体では物を作らない）
+      let frame = walk;
+      let lunge = false;
+      if (strike || volleyAt !== null) {
+        const act = bodyAct(model, this.rhythms[slot]!, { rout: look.rout, strike, volleyAt, beat, walk });
+        frame = act.frame;
+        lunge = act.lunge;
+      }
+      const ref = isPoseFrame(frame) ? stackTextures.fight(model, this.team, frame, angle) : this.frameOf(model, frame, angle);
       if (!ref) {
         missing++;
         b.img.setVisible(false);
         return;
       }
       // 押せる範囲・数字の箱の高さ・倒れた兵の位置は、立った絵（歩くコマ 0）の範囲で決める（突くたびに動かないように。design §17.3）
-      const stand = isPoseFrame(act.frame) ? (stackTextures.soldier('battle', model, this.team, 0, angle) ?? ref) : ref;
+      const stand = isPoseFrame(frame) ? (stackTextures.soldier('battle', model, this.team, 0, angle) ?? ref) : ref;
       // 取り込み直した絵（同じ鍵の新しいテクスチャ）にも切り替わるよう、取り込んだ時刻も見る
       const key = `${ref.key}|${ref.frame}|${ref.sheet.readyAt}`;
       if (key !== b.key) {
@@ -228,11 +233,9 @@ export class SquadSprite {
         b.key = key;
       }
       const sc = display * ref.display;
-      // 突きのコマの間だけ、部隊の向きへ踏み込む（design §17.4）
-      const fwd = act.lunge ? LUNGE_PX : 0;
       // 盤の上のずれ（盤の px。前は部隊の向き）
-      const du = off.u + Math.cos(heading) * fwd;
-      const dv = off.v + Math.sin(heading) * fwd;
+      const du = off.u;
+      const dv = off.v;
       let x: number;
       let y: number;
       let depth: number;
@@ -262,6 +265,18 @@ export class SquadSprite {
         // 城壁・城門のそばでは、線のどちら側にいるかで前後を直す（design §16.5。線がなければそのまま）
         depth = bv.lineDepth(fx, fy, p.depth, size / k);
       }
+      // 突きのコマの間だけ、部隊の向きへ踏み込む（design §17.4）。動かすのは絵だけで、押せる範囲・数字の箱・棒・倒れた兵の位置（b.x・b.y）は動かさない
+      let ix = x;
+      let iy = y;
+      let idepth = depth;
+      if (lunge && hasFoot) {
+        const lx = footX + (Math.cos(heading) * LUNGE_PX) / 32;
+        const ly = footY + (Math.sin(heading) * LUNGE_PX) / 32;
+        const q = bv.project(lx, ly, bv.ground(lx, ly));
+        ix = q.x;
+        iy = q.y;
+        idepth = bv.lineDepth(lx, ly, q.depth, size / k);
+      }
       const ext = stand.info.ext;
       const ssc = display * stand.display;
       b.left = ext.left * ssc;
@@ -276,12 +291,9 @@ export class SquadSprite {
       b.footX = footX;
       b.footY = footY;
       b.size = size;
-      b.img.setVisible(true).setPosition(b.x, b.y).setScale(sc).setDepth(depth);
+      b.img.setVisible(true).setPosition(Math.round(ix), Math.round(iy)).setScale(sc).setDepth(idepth);
     });
     this.missing = missing;
-    // 最後に兵が見えていたコマの位置を覚える。敗走で兵がいなくなったときは捨てる（敗走中に全滅したとき、古い位置に倒れた兵を出さない）
-    if (this.bodies.some((b) => b.img.visible)) this.lastCenters = this.visibleCenters();
-    else if (look.rout > 0) this.lastCenters = [];
     this.drawBar(look, n, k);
     this.drawMarks(look, n > 0 && missing < 3, time, center);
     return lost;
@@ -369,13 +381,9 @@ export class SquadSprite {
    * 見えている兵の体のまん中（足もとから、絵の上の端の半分だけ上）と絵の大きさ（全滅したときの倒れた兵の演出に使う）。
    * 見えている兵がいなければ、最後に兵が見えていたコマの位置（全滅の出来事を出す前に、もう隠れていることがあるため。design §17.8）
    */
-  soldierCenters(): { x: number; y: number; w: number; h: number }[] {
-    const now = this.visibleCenters();
-    return now.length > 0 ? now : this.lastCenters;
-  }
-
-  private visibleCenters(): { x: number; y: number; w: number; h: number }[] {
-    return this.bodies.filter((b) => b.img.visible).map((b) => ({ x: b.x, y: b.y - b.up / 2, w: b.left + b.right, h: b.up + b.down }));
+  soldierCenters(): BodyCenter[] {
+    const now = this.bodies.filter((b) => b.img.visible).map((b) => ({ x: b.x, y: b.y - b.up / 2, w: b.left + b.right, h: b.up + b.down }));
+    return now.length > 0 ? now : this.seen.get();
   }
 
   /** いちばん手前の兵の前後の値（並べ直しに使う） */
@@ -385,13 +393,15 @@ export class SquadSprite {
   }
 
   hide(): void {
+    // 隠す前に、見えていた兵の位置を覚える（全滅の出来事を、隠れたあとに出すため。敗走で兵が 0 なら空になる。design §17.8）
+    if (this.visible) this.seen.record(this.bodies);
     for (const b of this.bodies) b.img.setVisible(false);
     this.bar.setVisible(false);
     this.marksKey = 'hidden';
     this.marks.clear();
     this.visible = false;
     this.walk.reset();
-    this.prevTotal = null;
+    this.loss.reset();
   }
 
   destroy(): void {
