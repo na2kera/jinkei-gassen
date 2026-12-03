@@ -3,7 +3,7 @@
 
 import { angleOf, ANGLES, bakeGeom, bakeOne, colorTable, copySwapped, extentOf, sheetLayout, slotPos, teamPixels, teamSwap, type Extent, type Geom } from './bake.ts';
 import { carvePart, emptyVox, makeModel, type Model } from './carve.ts';
-import { centerOf, dimsOf, MODEL_IDS, modelParts, TREE_DIMS, TREE_IDS, treeParts, WALK_FRAMES, type ModelId, type TreeId } from './parts.ts';
+import { centerOf, dimsOf, FIGHT_MODEL_IDS, isPoseFrame, MODEL_IDS, modelParts, POSE_FRAMES, TREE_DIMS, TREE_IDS, treeParts, WALK_FRAMES, type ModelId, type TreeId } from './parts.ts';
 import { familyIds, familyOf, PROP_H, PROP_IDS, propModel, type PropId, type TerrainGroup } from './props.ts';
 
 /** 揃い（配置・公開・戦闘・木・地形（柵・城壁・城門。design §16.4）） */
@@ -27,7 +27,7 @@ export function terrainAngles(scale: number, n = ANGLES): number[] {
 }
 export const TERRAIN_SCALES = [1, 0.94, 0.65, 0.79] as const;
 
-/** 1 コマの中身。soldier は 型 × 陣営 × 歩くコマ × 角度、tree は 木の種 × 角度 */
+/** 1 コマの中身。soldier は 型 × 陣営 × コマ（walk。0〜3 は歩くコマ、4 からは戦う姿勢。design §17.2）× 角度、tree は 木の種 × 角度 */
 export type FrameSpec =
   | { readonly t: 'soldier'; readonly model: ModelId; readonly team: 0 | 1; readonly walk: number; readonly angle: number }
   | { readonly t: 'tree'; readonly tree: TreeId; readonly angle: number }
@@ -152,6 +152,22 @@ function battleSpec(model: ModelId, n: number): SheetSpec {
   return { key: soldierSheetKey('battle', model), set: 'battle', scale: BATTLE_SCALE, model, frames };
 }
 
+/** 戦う姿勢の絵の鍵（型ごとに別の 1 枚。design §17.3） */
+export function fightSheetKey(model: ModelId): string {
+  return `stk-battle-${model}-fight`;
+}
+
+/**
+ * 戦う姿勢の絵（戦闘の揃いの 1 枚。大きさ 0.84。両軍 × 姿勢のコマ（4 から）× N 角度。敵軍は自軍の写し）。
+ * 歩く絵と別の 1 枚にするのは、槍や刀が前へ出るコマで、歩く絵の枠まで大きくしないため（design §17.3）
+ */
+function fightSpec(model: ModelId, n: number): SheetSpec {
+  const frames: FrameSpec[] = [];
+  for (const team of [0, 1] as const)
+    for (let k = 0; k < POSE_FRAMES[model]; k++) for (let a = 0; a < n; a++) frames.push({ t: 'soldier', model, team, walk: WALK_FRAMES + k, angle: a });
+  return { key: fightSheetKey(model), set: 'battle', scale: BATTLE_SCALE, model, frames };
+}
+
 /** 木の揃い（2 種 × N 角度。大きさごとに 1 枚） */
 function treeSpec(scale: number, n: number): SheetSpec {
   const frames: FrameSpec[] = [];
@@ -174,7 +190,8 @@ export function setSheets(set: SetId, n = ANGLES, groups: readonly TerrainGroup[
     case 'reveal':
       return MODEL_IDS.map((m) => revealSpec(m, n));
     case 'battle':
-      return MODEL_IDS.map((m) => battleSpec(m, n));
+      // 歩く絵（型の順）のあとに、戦う姿勢の絵（型の順）
+      return [...MODEL_IDS.map((m) => battleSpec(m, n)), ...FIGHT_MODEL_IDS.map((m) => fightSpec(m, n))];
     case 'tree':
       return TREE_SCALES.map((s) => treeSpec(s, n));
     case 'terrain':
@@ -333,7 +350,8 @@ export class BakeQueue {
     const key = soldierModelKey(id, walk);
     const have = this.models.get(key);
     if (have) return have;
-    const dims = dimsOf(id);
+    // 戦う姿勢のコマ（4 から）は、広げた箱で削り出す（design §17.2）
+    const dims = dimsOf(id, walk);
     const vox = emptyVox(dims);
     for (const e of modelParts(id, walk)) {
       const t0 = this.now();
@@ -342,7 +360,7 @@ export class BakeQueue {
       this.stats.carveParts++;
       yield;
     }
-    const m = makeModel(dims, vox, centerOf(id));
+    const m = makeModel(dims, vox, centerOf(id, walk));
     this.models.set(key, m);
     return m;
   }
@@ -515,6 +533,8 @@ export class BakeQueue {
       ...(countTeam ? { teamPx } : {}),
     };
     this.skip.add(spec.key);
+    // 戦う姿勢の型（広げた箱）は、その型の戦う姿勢の 1 枚でしか使わないので、焼き終えたら捨てる（焼いている間の量を抑える。design §17.3）
+    for (const f of specFrames) if (f.t === 'soldier' && isPoseFrame(f.walk)) this.models.delete(soldierModelKey(f.model, f.walk));
     this.emit(out);
   }
 }
