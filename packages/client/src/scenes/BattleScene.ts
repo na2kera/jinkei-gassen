@@ -902,7 +902,6 @@ export class BattleScene extends Phaser.Scene {
     }
     const out = this.sparkOut;
     this.sparks.step(this.beat, now, this.speed, this.relations, this.struck, Math.random, out);
-    let clash = false;
     for (let i = 0; i < out.fire.length; i++) {
       const r = out.fire[i]!;
       const a = byId.get(r.attacker);
@@ -916,10 +915,9 @@ export class BattleScene extends Phaser.Scene {
       const my = (pa.y + pb.y) / 2 + (Math.random() - 0.5) * 8;
       if (Math.random() < 0.6) this.effects?.spark(mx, my, now);
       else this.effects?.dust(mx, my, now);
-      clash = true;
+      // 音は組ごとに鳴らす（いまと同じ。重なりは sfx の間引き（180ms）で 1 回になる）
+      playClash();
     }
-    // 同じコマで出す組がいくつあっても、音は 1 回
-    if (clash) playClash();
   }
 
   private sampleIndex(samples: UnitSample[]): Map<number, UnitSample> {

@@ -68,8 +68,8 @@ export class StrikeTracker {
       if (tgt && tgt.status !== 'gone' && Math.hypot(u.x - tgt.x, u.y - tgt.y) <= (isGate ? GATE_MELEE_DIST : MELEE_DIST)) {
         if (m && m.rel.target === t && m.rel.gate === isGate) m.tick = tick;
         else this.last.set(u.id, { tick, rel: { attacker: u.id, target: t, gate: isGate } });
-      } else if (m && m.rel.target !== t) {
-        // 別の相手（遠い相手への矢など）を攻めた：古い相手への保ちは捨てる
+      } else if (m) {
+        // 近接の距離の外の相手を攻めた（別の相手への矢、離れた同じ相手への矢など）：保ちは捨てる
         this.last.delete(u.id);
       }
     }
@@ -113,13 +113,14 @@ export interface SparkOut {
 }
 
 /**
- * 火花と音を、突きに合わせる（design §17.7）。組ごとに、nextSpark の時刻が来たら出す番にし、
+ * 火花と音を、突きに合わせる（design §17.7）。組ごとに、次の時刻が来たら出す番にし、
  * その組で攻めた側の兵が突き切ったコマ（struck）か、番になってから SPARK_WAIT_MS（beat）たったコマに出す。
+ * 次の時刻は、番になった時刻 + (350〜850) ÷ 倍速（待ったぶん間隔が延びないように。出す回数の決まりはいまのまま。decisions §26）。
  * 組の関係がなくなったら番を捨てる（攻める相手を替えたとき、古い組で出さない）
  */
 export class SparkCue {
-  /** 組 → 番になったときの beat */
-  private readonly due = new Map<number, number>();
+  /** 組 → 番になったときの beat と時刻（実時間） */
+  private readonly due = new Map<number, { beat: number; now: number }>();
   /** 組 → 次に番にしてよい時刻（実時間） */
   private readonly next = new Map<number, number>();
   private readonly first = new Map<number, Relation>();
@@ -141,13 +142,13 @@ export class SparkCue {
       let since = this.due.get(key);
       if (since === undefined) {
         if (now < (this.next.get(key) ?? 0)) continue;
-        since = beat;
-        this.due.set(key, beat);
+        since = { beat, now };
+        this.due.set(key, since);
       }
       const hit = this.struckPairs.has(key);
-      if (!hit && beat - since < SPARK_WAIT_MS) continue;
+      if (!hit && beat - since.beat < SPARK_WAIT_MS) continue;
       this.due.delete(key);
-      this.next.set(key, now + (350 + rand() * 500) / speed);
+      this.next.set(key, since.now + (350 + rand() * 500) / speed);
       out.fire.push(r);
       out.onStrike.push(hit);
     }

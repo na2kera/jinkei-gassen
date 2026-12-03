@@ -191,6 +191,10 @@ test('M8 途切れの保ち：場面は 2 刻みごと。空の場面 1 枚ま�
   run(t6, 10, [unit(1, 0, 0, 2), unit(2, 1, 0, null), unit(3, 4, 0, null)]);
   assert.deepEqual(run(t6, 12, [unit(1, 0, 0, 3), unit(2, 2, 0, null), unit(3, 4, 0, null)]), []);
   assert.deepEqual(run(t6, 14, [unit(1, 0, 0, null), unit(2, 1, 0, null), unit(3, 4, 0, null)]), []);
+  // 同じ相手でも、近接の距離の外から攻めた（離れて矢を射始めた）ら、すぐ捨てる（Fable の再レビュー）
+  const t10 = new StrikeTracker();
+  run(t10, 10, [unit(1, 0, 0, 2), unit(2, 1, 0, null)]);
+  assert.deepEqual(run(t10, 12, [unit(1, 0, 0, 2), unit(2, 3, 0, null)]), []);
   // 後退の号令でも、奥の 2 行に着いて近接で攻めていれば突く（engine は堅守と同じく戦う）
   assert.deepEqual(run(new StrikeTracker(), 10, [unit(1, 0, 0, 2, { order: 'retreat' }), unit(2, 1, 0, null)]), ['1>2']);
   // 描く前に場面が 2 枚まとめて届いても（刻み 12 で攻め、14 で空）、刻みを飛ばさずに保つ（Fable の再現）
@@ -381,6 +385,12 @@ test('M13 火花の番：時刻が来たら番にし、その組で攻めた側�
   assert.equal(fire(c4, 450, 20, [r12], []).fire.length, 0);
   assert.equal(fire(c4, 849, 30, [r12], []).fire.length, 0);
   assert.equal(fire(c4, 850, 40, [r12], []).fire.length, 1);
+  // 次の時刻は、番になった時刻から数える（突きを待ったぶん、間隔は延びない）：番 1000・出す 1300 なら、次は 1000 + 350
+  const c6 = new SparkCue();
+  assert.equal(fire(c6, 0, 1000, [r12], []).fire.length, 0);
+  assert.equal(fire(c6, 300, 1300, [r12], [1]).fire.length, 1);
+  assert.equal(fire(c6, 340, 1349, [r12], [1]).fire.length, 0);
+  assert.equal(fire(c6, 350, 1350, [r12], [1]).fire.length, 1);
   // 2 倍速では、次に番にしてよい時刻が半分
   const c5 = new SparkCue();
   fire(c5, 0, 0, [r12], [1], 2);

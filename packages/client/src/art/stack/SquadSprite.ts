@@ -275,7 +275,8 @@ export class SquadSprite {
         const q = bv.project(lx, ly, bv.ground(lx, ly));
         ix = q.x;
         iy = q.y;
-        idepth = bv.lineDepth(lx, ly, q.depth, size / k);
+        // 城壁・城門の線のどちら側かは、踏み込む前の足もとで決める（棒と同じ側に収める）
+        idepth = depth + (q.depth - raw);
       }
       const ext = stand.info.ext;
       const ssc = display * stand.display;
