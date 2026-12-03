@@ -1,4 +1,4 @@
-// 立体の部隊の絵（design §14.8）。焼いた兵の絵を 1〜3 体並べ、向き・歩く動き・敗走・兵の残りの棒・印を描く。
+// 立体の部隊の絵（design §14.8）。焼いた兵の絵を 1〜3 体並べ、向き・歩く動き・戦う動き（design §17）・敗走・兵の残りの棒・印を描く。
 // 口は古い UnitSprite と同じ（apply・hide・destroy・soldierCenters）に、押せる範囲を返す hitBoxes を足した。
 // 体の数・並び・型の選び方は squad.ts（画面なしで確かめられる）。投影は BoardView だけを通す。
 
@@ -13,7 +13,8 @@ import { COLOR, SIDE_COLOR } from '../palette.ts';
 import { ANGLES, SQUASH } from './bake.ts';
 import type { FrameRef } from './stackTextures.ts';
 import { stackTextures } from './stackTextures.ts';
-import { barLength, countFor, modelFor, slotOffset, WalkTracker, walkFrame } from './squad.ts';
+import { isPoseFrame } from './parts.ts';
+import { barLength, bodyAct, countFor, LUNGE_PX, lostSlots, modelFor, rhythmOf, slotOffset, WalkTracker, walkFrame, type Rhythm } from './squad.ts';
 
 /**
  * 部隊ごとの旗（士気の旗）を出すか（decisions §24：立体の画面では出さない。本陣の幟は絵に入っている）。
@@ -40,7 +41,12 @@ export interface SquadLook {
   rout: number;
   highlight: boolean;
   moving?: boolean;
-  fighting?: boolean;
+  /** 突く部隊か（自分が近接で攻撃している。design §17.4） */
+  strike?: boolean;
+  /** リズムの時計（実時間 × 倍速を足したもの。ミリ秒。design §17.4） */
+  beat?: number;
+  /** 弓兵の一斉射の放つ時刻（リズムの時計。予定がなければ null。design §17.5） */
+  volleyAt?: number | null;
   /** いまの時刻（ミリ秒） */
   time?: number;
   order?: OrderKind | null;
@@ -58,7 +64,7 @@ export interface SquadLook {
 interface Body {
   img: Phaser.GameObjects.Image;
   key: string;
-  /** いまの絵の、足もとからの範囲（表示の倍率を掛けたあと）と足もとの画面の点・前後 */
+  /** 立った絵（歩くコマ 0）の、足もとからの範囲（表示の倍率を掛けたあと）と足もとの画面の点・前後。戦う姿勢でも、押せる範囲などはこの範囲（design §17.3） */
   left: number;
   right: number;
   up: number;
@@ -76,6 +82,9 @@ interface Body {
   size: number;
 }
 
+/** 体が減らなかったときの、消えた体の位置（毎コマ物を作らない） */
+const NO_LOST: readonly { x: number; y: number }[] = [];
+
 export class SquadSprite {
   readonly team: 0 | 1;
   readonly kind: Kind;
@@ -86,7 +95,12 @@ export class SquadSprite {
   private readonly bar: Phaser.GameObjects.Graphics;
   private marksKey = '';
   private readonly walk = new WalkTracker();
-  private lastTime: number | null = null;
+  /** 体ごとのリズム（design §17.4） */
+  private readonly rhythms: readonly Rhythm[];
+  /** 前の apply の体の数（敗走していないときだけ。初め・隠したあとは null。design §17.8） */
+  private prevTotal: number | null = null;
+  /** 最後に兵が見えていたコマの、体のまん中（全滅の出来事を出すときに、もう隠れていたら使う。design §17.8） */
+  private lastCenters: { x: number; y: number; w: number; h: number }[] = [];
   private visible = false;
   private set: SquadSet;
   private layer: Phaser.GameObjects.Container;
@@ -108,6 +122,7 @@ export class SquadSprite {
     this.kind = kind;
     this.id = id;
     this.seed = id;
+    this.rhythms = [0, 1, 2].map((slot) => rhythmOf(id, slot));
     this.set = set;
     this.layer = layer;
     for (let i = 0; i < 3; i++) {
@@ -149,30 +164,43 @@ export class SquadSprite {
     return stackTextures.soldier('deploy', model, this.team, 0, this.team === 0 ? 0 : ANGLES / 2);
   }
 
-  apply(look: SquadLook): void {
+  /**
+   * 描く。返すのは、このコマで兵が減って消えた体のまん中（敗走していない部隊で、体の数が減り 0 にならなかったとき。design §17.8）。
+   * 配置・公開では兵の数が変わらないので、いつも空になる
+   */
+  apply(look: SquadLook): readonly { x: number; y: number }[] {
     const bv = this.bv;
     const time = look.time ?? 0;
-    const dt = this.lastTime === null ? 0 : time - this.lastTime;
-    this.lastTime = time;
     const drag = look.dragAt ?? null;
     if (!this.visible || drag) this.walk.reset();
+    if (!this.visible) this.prevTotal = null;
     this.visible = true;
-    const dist = drag ? 0 : this.walk.update(look.wx, look.wy, dt, !!look.fighting);
-    let n: number = countFor(look.menRatio);
+    const dist = drag ? 0 : this.walk.update(look.wx, look.wy);
+    const total0 = countFor(look.menRatio);
+    let n: number = total0;
     if (look.rout > 0) n = Math.ceil(n * (1 - look.rout));
     const spread = 1 + 1.2 * look.rout;
     const heading = Math.atan2(look.fy, look.fx);
     const angle = bv.angleIndex(look.fx, look.fy);
     const display = look.display ?? 1;
-    const moving = !drag && (!!look.moving || !!look.fighting || look.rout > 0);
+    const moving = !drag && (!!look.moving || look.rout > 0);
     const k = bv.cam.k;
-    // 近接で戦っている間は、体を前後に ±1.4px（140 ミリ秒の拍の正弦）
-    const fightBob = look.fighting && !drag ? 1.4 : 0;
+    const strike = !drag && this.set === 'battle' && !!look.strike;
+    const volleyAt = !drag && this.set === 'battle' ? (look.volleyAt ?? null) : null;
+    const beat = look.beat ?? 0;
     // 2 体の本陣：いまの向きで幟が広く見えるほうの護衛
     const pxA = stackTextures.sheet('stk-battle-guardA')?.teamPx;
     const pxB = stackTextures.sheet('stk-battle-guardB')?.teamPx;
     const guardAWider = !pxA || !pxB ? true : pxA[angle]! >= pxB[angle]!;
     const center = drag ?? bv.toScreen(look.wx, look.wy);
+    // 兵が減って消える体（前のコマの位置。design §17.8）
+    let lost: readonly { x: number; y: number }[] = NO_LOST;
+    if (!drag && look.rout === 0 && this.prevTotal !== null && total0 < this.prevTotal && total0 > 0) {
+      const slots = lostSlots(this.kind, this.prevTotal, total0, guardAWider);
+      const got = slots.map((i) => this.bodies[i]).filter((b): b is Body => !!b && b.img.visible).map((b) => ({ x: b.x, y: b.y - b.up / 2 }));
+      if (got.length > 0) lost = got;
+    }
+    this.prevTotal = look.rout === 0 && !drag ? total0 : null;
     let missing = 0;
     this.bodies.forEach((b, slot) => {
       const total = countFor(look.menRatio);
@@ -182,12 +210,17 @@ export class SquadSprite {
         return;
       }
       const model = modelFor(this.kind, total as 1 | 2 | 3, slot, guardAWider);
-      const ref = this.frameOf(model, walkFrame(dist, slot, this.seed, moving), angle);
+      const walk = walkFrame(dist, slot, this.seed, moving);
+      // 戦う動き（design §17.6）：敗走 → 突く → 一斉射 → いつも
+      const act = strike || volleyAt !== null ? bodyAct(model, this.rhythms[slot]!, { rout: look.rout, strike, volleyAt, beat, walk }) : { frame: walk, lunge: false };
+      const ref = isPoseFrame(act.frame) ? stackTextures.fight(model, this.team, act.frame, angle) : this.frameOf(model, act.frame, angle);
       if (!ref) {
         missing++;
         b.img.setVisible(false);
         return;
       }
+      // 押せる範囲・数字の箱の高さ・倒れた兵の位置は、立った絵（歩くコマ 0）の範囲で決める（突くたびに動かないように。design §17.3）
+      const stand = isPoseFrame(act.frame) ? (stackTextures.soldier('battle', model, this.team, 0, angle) ?? ref) : ref;
       // 取り込み直した絵（同じ鍵の新しいテクスチャ）にも切り替わるよう、取り込んだ時刻も見る
       const key = `${ref.key}|${ref.frame}|${ref.sheet.readyAt}`;
       if (key !== b.key) {
@@ -195,8 +228,8 @@ export class SquadSprite {
         b.key = key;
       }
       const sc = display * ref.display;
-      const ph = slot * 1.7 + this.seed * 0.9;
-      const fwd = fightBob ? Math.sin(time / 140 + ph) * fightBob : 0;
+      // 突きのコマの間だけ、部隊の向きへ踏み込む（design §17.4）
+      const fwd = act.lunge ? LUNGE_PX : 0;
       // 盤の上のずれ（盤の px。前は部隊の向き）
       const du = off.u + Math.cos(heading) * fwd;
       const dv = off.v + Math.sin(heading) * fwd;
@@ -229,11 +262,12 @@ export class SquadSprite {
         // 城壁・城門のそばでは、線のどちら側にいるかで前後を直す（design §16.5。線がなければそのまま）
         depth = bv.lineDepth(fx, fy, p.depth, size / k);
       }
-      const ext = ref.info.ext;
-      b.left = ext.left * sc;
-      b.right = ext.right * sc;
-      b.up = ext.up * sc;
-      b.down = ext.down * sc;
+      const ext = stand.info.ext;
+      const ssc = display * stand.display;
+      b.left = ext.left * ssc;
+      b.right = ext.right * ssc;
+      b.up = ext.up * ssc;
+      b.down = ext.down * ssc;
       b.x = Math.round(x);
       b.y = Math.round(y);
       b.depth = depth;
@@ -245,8 +279,12 @@ export class SquadSprite {
       b.img.setVisible(true).setPosition(b.x, b.y).setScale(sc).setDepth(depth);
     });
     this.missing = missing;
+    // 最後に兵が見えていたコマの位置を覚える。敗走で兵がいなくなったときは捨てる（敗走中に全滅したとき、古い位置に倒れた兵を出さない）
+    if (this.bodies.some((b) => b.img.visible)) this.lastCenters = this.visibleCenters();
+    else if (look.rout > 0) this.lastCenters = [];
     this.drawBar(look, n, k);
     this.drawMarks(look, n > 0 && missing < 3, time, center);
+    return lost;
   }
 
   /** 兵の残りの棒：減った部隊だけ。いちばん手前の兵の足もとの 2px 下、画面の上で水平 */
@@ -327,8 +365,16 @@ export class SquadSprite {
     return boxes.length ? Math.min(...boxes.map((b) => b.y)) : null;
   }
 
-  /** 見えている兵の体のまん中（足もとから、絵の上の端の半分だけ上）と絵の大きさ（全滅したときの倒れた兵の演出に使う） */
+  /**
+   * 見えている兵の体のまん中（足もとから、絵の上の端の半分だけ上）と絵の大きさ（全滅したときの倒れた兵の演出に使う）。
+   * 見えている兵がいなければ、最後に兵が見えていたコマの位置（全滅の出来事を出す前に、もう隠れていることがあるため。design §17.8）
+   */
   soldierCenters(): { x: number; y: number; w: number; h: number }[] {
+    const now = this.visibleCenters();
+    return now.length > 0 ? now : this.lastCenters;
+  }
+
+  private visibleCenters(): { x: number; y: number; w: number; h: number }[] {
     return this.bodies.filter((b) => b.img.visible).map((b) => ({ x: b.x, y: b.y - b.up / 2, w: b.left + b.right, h: b.up + b.down }));
   }
 
@@ -345,7 +391,7 @@ export class SquadSprite {
     this.marks.clear();
     this.visible = false;
     this.walk.reset();
-    this.lastTime = null;
+    this.prevTotal = null;
   }
 
   destroy(): void {
